@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.streamlit/
+videos/*.mp4
+output/*.wav
+output/*.pkl
+output/*.mp4
+output/*.csv
+output/*.json
+src/output/
+*.csv
+*.mp4
+*.wav
+*.pdf

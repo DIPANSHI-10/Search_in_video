@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from summary import summarize_segments, fetch_google_images, generate_comprehensive_summary
+from summary import summarize_segments, generate_comprehensive_summary
 
 try:
     from sklearn.feature_extraction.text import HashingVectorizer
@@ -42,36 +42,6 @@ try:
 except ImportError:
     faiss = None
 
-EMOTION_CLASSIFIER = None
-EMOTION_CLASSIFIER_INITIALIZED = False
-
-def load_emotion_classifier():
-    """Lazy load emotion classifier on first use."""
-    global EMOTION_CLASSIFIER, EMOTION_CLASSIFIER_INITIALIZED
-    
-    if EMOTION_CLASSIFIER_INITIALIZED:
-        return EMOTION_CLASSIFIER
-    
-    EMOTION_CLASSIFIER_INITIALIZED = True
-    
-    try:
-        from transformers import pipeline
-        print("Loading zero-shot emotion classification model...")
-        # Use zero-shot classification for better performance
-        EMOTION_CLASSIFIER = pipeline(
-            "zero-shot-classification",
-            model="facebook/bart-large-mnli",
-            device=-1  # Use CPU
-        )
-        print("[OK] Emotion classifier loaded successfully!")
-        return EMOTION_CLASSIFIER
-    except ImportError:
-        print("[ERROR] transformers not installed. Install with: pip install transformers torch")
-        return None
-    except Exception as e:
-        print(f"[ERROR] Error loading emotion classifier: {e}")
-        return None
-
 
 def ensure_output_dir():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -87,6 +57,7 @@ def save_cache(video_path: str, segments, embeddings, model):
             "segments": segments,
             "embeddings": embeddings,
             "backend_name": backend_name,
+            "version": "rechunk_v1"
         }
         with open(CACHE_FILE, "wb") as f:
             pickle.dump(cache_data, f)
@@ -99,7 +70,12 @@ def load_cache():
     if os.path.isfile(CACHE_FILE):
         try:
             with open(CACHE_FILE, "rb") as f:
-                return pickle.load(f)
+                data = pickle.load(f)
+                if data.get("version") == "rechunk_v1":
+                    return data
+                else:
+                    print("Cache version mismatch. Ignoring old cache.")
+                    return None
         except Exception as e:
             print(f"Warning: Could not load cache: {e}")
     return None
@@ -198,14 +174,125 @@ def load_whisper_model(model_name: str = "small"):
     return whisper.load_model(model_name)
 
 
+import re
+
+def rechunk_segments(raw_segments):
+    """
+    Re-chunk Whisper segments at sentence boundaries.
+
+    Algorithm:
+      1. Flatten all words (with timestamps) from raw segments.
+      2. Split at sentence boundaries (. ? !) into individual sentences.
+      3. Merge orphan fragments (< 4 words) into the previous sentence.
+      4. Merge adjacent micro-segments if combining them stays under
+         3 sentences AND under 25 seconds (prevents over-fragmentation).
+
+    Accepts segments with or without word-level timestamps.
+    If word timestamps are missing, proportionally estimates them
+    from segment-level start/end by character position.
+    """
+    # ── Step 0: flatten words ──────────────────────────────────────
+    all_words = []
+    for seg in raw_segments:
+        if "words" in seg and seg["words"]:
+            for w in seg["words"]:
+                all_words.append({
+                    "word": w.get("word", ""),
+                    "start": float(w["start"]),
+                    "end": float(w["end"]),
+                })
+        else:
+            # Fallback: proportional character-position timestamps
+            text = seg.get("text", "").strip()
+            if not text:
+                continue
+            words = text.split()
+            if not words:
+                continue
+            seg_start = float(seg["start"])
+            seg_end = float(seg["end"])
+            total_chars = sum(len(w) for w in words) + len(words) - 1
+            char_dur = (seg_end - seg_start) / total_chars if total_chars > 0 else 0
+
+            pos = 0
+            for i, w in enumerate(words):
+                w_start = seg_start + pos * char_dur
+                pos += len(w)
+                w_end = seg_start + pos * char_dur
+                if i < len(words) - 1:
+                    pos += 1  # space
+                all_words.append({"word": " " + w, "start": w_start, "end": w_end})
+
+    if not all_words:
+        return []
+
+    # ── Step 1: group words into sentences ─────────────────────────
+    sentences = []        # list of lists-of-word-dicts
+    current_sentence = []
+
+    for w in all_words:
+        current_sentence.append(w)
+        stripped = w["word"].strip()
+        if re.search(r'[.?!]+$', stripped):
+            sentences.append(current_sentence)
+            current_sentence = []
+
+    # Leftover words (no trailing punctuation) become the last sentence
+    if current_sentence:
+        sentences.append(current_sentence)
+
+    if not sentences:
+        return []
+
+    # ── Step 2: build one segment per sentence ─────────────────────
+    def words_to_segment(word_list):
+        text = "".join(w["word"] for w in word_list).strip()
+        return {
+            "text": text,
+            "start": round(float(word_list[0]["start"]), 2),
+            "end": round(float(word_list[-1]["end"]), 2),
+        }
+
+    segments = [words_to_segment(s) for s in sentences if s]
+
+    # ── Step 3: merge orphan fragments (< 4 words) into previous ──
+    merged = []
+    for seg in segments:
+        wc = len(seg["text"].split())
+        if wc < 4 and merged:
+            merged[-1]["text"] += " " + seg["text"]
+            merged[-1]["end"] = seg["end"]
+        else:
+            merged.append(seg)
+
+    # ── Step 4: merge adjacent micro-segments ──────────────────────
+    # If two neighbours together are still < 8 s AND ≤ 3 sentences
+    # worth of text, combine them to avoid over-fragmentation.
+    final = [merged[0]] if merged else []
+    sent_counts = [1] if merged else []
+
+    for i in range(1, len(merged)):
+        prev = final[-1]
+        curr = merged[i]
+        combined_dur = curr["end"] - prev["start"]
+        combined_sents = sent_counts[-1] + 1
+
+        if combined_dur < 8.0 and combined_sents <= 3:
+            final[-1]["text"] += " " + curr["text"]
+            final[-1]["end"] = curr["end"]
+            sent_counts[-1] = combined_sents
+        else:
+            final.append(curr)
+            sent_counts.append(1)
+
+    return final
+
+
 def transcribe_audio(audio_path: str, model=None):
     if model is None:
         model = load_whisper_model()
-    result = model.transcribe(audio_path)
-    return [
-        {"text": seg["text"].strip(), "start": seg["start"], "end": seg["end"]}
-        for seg in result.get("segments", [])
-    ]
+    result = model.transcribe(audio_path, word_timestamps=True)
+    return rechunk_segments(result.get("segments", []))
 
 
 def load_sentence_transformer(model_name: str = "all-MiniLM-L6-v2"):
@@ -260,9 +347,6 @@ def load_cached_model(backend_name: Optional[str] = None):
 
 
 def create_embeddings(segments):
-    # Detect emotions for all segments first
-    segments = detect_all_segment_emotions(segments)
-    
     # Create text embeddings
     model = load_text_encoder()
     texts = [segment["text"] for segment in segments]
@@ -287,145 +371,6 @@ def normalize_embeddings(embeddings: np.ndarray):
     return embeddings / np.clip(norms, 1e-10, None)
 
 
-EMOTION_LABELS = ["happy", "sad", "fear", "disgust", "awful"]
-EMOTION_THRESHOLD = 0.45
-
-
-def find_segments(query: str, segments):
-    query_text = query.strip().lower()
-    if not query_text:
-        return []
-    return [
-        segment
-        for segment in segments
-        if query_text in segment["text"].lower()
-    ]
-
-
-def detect_emotion(query: str, model):
-    if model is None:
-        return None, 0.0
-    if not query.strip():
-        return None, 0.0
-
-    query_vec = model.encode([query], convert_to_tensor=False)
-    label_vecs = model.encode(EMOTION_LABELS, convert_to_tensor=False)
-    query_vec = np.asarray(query_vec, dtype=np.float32)
-    label_vecs = np.asarray(label_vecs, dtype=np.float32)
-
-    query_norm = query_vec / np.clip(np.linalg.norm(query_vec, axis=1, keepdims=True), 1e-10, None)
-    label_norm = label_vecs / np.clip(np.linalg.norm(label_vecs, axis=1, keepdims=True), 1e-10, None)
-
-    scores = label_norm.dot(query_norm.T).flatten()
-    best_index = int(np.argmax(scores))
-    return EMOTION_LABELS[best_index], float(scores[best_index])
-
-
-def find_emotional_segments(emotion: str, segments, model, top_k: int = DEFAULT_TOP_K):
-    if model is None:
-        raise ImportError("sentence-transformers model is not loaded.")
-    if not emotion or not segments:
-        return []
-
-    texts = [segment["text"] for segment in segments]
-    segment_embeddings = model.encode(texts, convert_to_tensor=False)
-    emotion_vec = model.encode([emotion], convert_to_tensor=False)
-
-    segment_embeddings = np.asarray(segment_embeddings, dtype=np.float32)
-    emotion_vec = np.asarray(emotion_vec, dtype=np.float32)
-
-    segment_norm = segment_embeddings / np.clip(np.linalg.norm(segment_embeddings, axis=1, keepdims=True), 1e-10, None)
-    emotion_norm = emotion_vec / np.clip(np.linalg.norm(emotion_vec, axis=1, keepdims=True), 1e-10, None)
-
-    scores = segment_norm.dot(emotion_norm.T).flatten()
-    best_indices = np.argsort(-scores)[:top_k]
-    return [
-        {**segments[i], "score": float(scores[i])}
-        for i in best_indices
-    ]
-
-
-def classify_segment_emotions(text: str):
-    """Classify emotions in a text segment using zero-shot classification."""
-    classifier = load_emotion_classifier()
-    if classifier is None:
-        return {}
-    try:
-        # Define emotion candidates
-        candidate_emotions = ["happy", "sad", "angry", "scared", "excited", "confused", "neutral", "disgusted", "surprised"]
-        
-        # Run zero-shot classification
-        result = classifier(text[:512], candidate_emotions)  # Limit to 512 chars
-        
-        # Convert to emotion scores
-        emotion_scores = {}
-        if "scores" in result and "labels" in result:
-            for label, score in zip(result["labels"], result["scores"]):
-                emotion_scores[label.lower()] = float(score)
-        
-        return emotion_scores
-    except Exception as e:
-        print(f"Error classifying emotions: {e}")
-        return {}
-
-
-def detect_all_segment_emotions(segments):
-    """Detect emotions for all segments and add to segment data."""
-    classifier = load_emotion_classifier()
-    if classifier is None:
-        # If classifier unavailable, add empty emotions dict
-        for segment in segments:
-            segment["emotions"] = {}
-        return segments
-    
-    try:
-        for i, segment in enumerate(segments):
-            emotions = classify_segment_emotions(segment.get("text", ""))
-            segment["emotions"] = emotions
-            if (i + 1) % 5 == 0:
-                print(f"Emotions detected for {i + 1}/{len(segments)} segments")
-    except Exception as e:
-        print(f"Error detecting segment emotions: {e}")
-        for segment in segments:
-            if "emotions" not in segment:
-                segment["emotions"] = {}
-    
-    return segments
-
-
-def find_segments_by_emotion_classifier(target_emotion: str, segments, top_k: int = DEFAULT_TOP_K):
-    """Find segments that match target emotion using pre-trained classifier."""
-    classifier = load_emotion_classifier()
-    if classifier is None:
-        return []
-    
-    target_emotion_lower = target_emotion.lower().strip()
-    scored_segments = []
-    
-    # Check each segment's detected emotions
-    for segment in segments:
-        emotions = segment.get("emotions", {})
-        
-        # Direct match: look for exact emotion in detected emotions
-        if target_emotion_lower in emotions:
-            score = emotions[target_emotion_lower]
-        else:
-            # Fallback: run zero-shot classification on the segment text for this specific emotion
-            try:
-                result = classifier(segment.get("text", "")[:512], [target_emotion_lower])
-                if "scores" in result and len(result["scores"]) > 0:
-                    score = float(result["scores"][0])
-                else:
-                    score = 0.0
-            except Exception:
-                score = 0.0
-        
-        if score > 0.0:  # Only include segments with detected emotion
-            scored_segments.append({**segment, "emotion_score": score})
-    
-    # Sort by emotion score and return top_k
-    sorted_segments = sorted(scored_segments, key=lambda x: x.get("emotion_score", 0.0), reverse=True)
-    return sorted_segments[:top_k]
 
 
 def search_segments(query: str, embeddings, model, segments, top_k: int = DEFAULT_TOP_K):
@@ -644,9 +589,12 @@ if st is not None:
         if st.button("Close Results", use_container_width=True):
             st.session_state.show_results = False
             st.rerun()
+
+
 else:
     def show_summary_dialog(summary_text: str):
         return None
+
 
 
 def run_cli():
@@ -691,6 +639,7 @@ def streamlit_app():
         raise ImportError("streamlit is not installed. Install streamlit to use the UI.")
 
     st.set_page_config(page_title="Video Search App", layout="wide")
+        
     logo_data = load_logo_image_data()
 
     logo_html = ""
@@ -939,7 +888,7 @@ def streamlit_app():
               <div class="hero-logo">__LOGO_HTML_HERE__</div>
               <h1 class="hero-title">Search in <span class="accent">Video</span></h1>
               <p class="hero-copy">
-                Upload a video, prepare it for search, and move through transcript, emotion, and summary workflows with a cleaner cinematic interface.
+                Upload a video, prepare it for search, and move through transcript search and summary workflows with a cleaner cinematic interface.
               </p>
               <div class="hero-features">
                 <div class="hero-feature">
@@ -947,8 +896,8 @@ def streamlit_app():
                   <p class="hero-feature-copy">Jump to the exact spoken moment with smooth result-to-player flow.</p>
                 </div>
                 <div class="hero-feature">
-                  <p class="hero-feature-title">Smart results</p>
-                  <p class="hero-feature-copy">Blend keyword matching, transcript context, and emotion-aware lookup.</p>
+                  <p class="hero-feature-title">Semantic Context</p>
+                  <p class="hero-feature-copy">Deep search inside transcripts powered by speech-to-text models.</p>
                 </div>
                 <div class="hero-feature">
                   <p class="hero-feature-title">Beautiful workflow</p>
@@ -1032,8 +981,6 @@ def streamlit_app():
 
     if "search_query" not in st.session_state:
         st.session_state.search_query = ""
-    if "search_mode" not in st.session_state:
-        st.session_state.search_mode = "Keyword"
     if "search_results" not in st.session_state:
         st.session_state.search_results = []
     if "selected_start" not in st.session_state:
@@ -1050,6 +997,7 @@ def streamlit_app():
         st.session_state.scroll_to_video = False
     if "generated_summary" not in st.session_state:
         st.session_state.generated_summary = ""
+
     particles_html = build_background_particles_html()
     page_shell_html = """
         <style>
@@ -1249,7 +1197,8 @@ def streamlit_app():
 
         /* Delay animations for child elements */
         [data-testid="column"]:nth-of-type(1) div[data-testid="stVerticalBlockBorderWrapper"] { animation-delay: 0.12s; }
-        [data-testid="column"]:nth-of-type(2) div[data-testid="stVerticalBlockBorderWrapper"] { animation-delay: 0.2s; }
+        [data-testid="column"]:nth-of-type(2) div[data-testid="stVerticalBlockBorderWrapper"] { animation-delay: 0.20s; }
+        [data-testid="column"]:nth-of-type(3) div[data-testid="stVerticalBlockBorderWrapper"] { animation-delay: 0.28s; }
 
         .card-header {
           display: flex;
@@ -1458,18 +1407,16 @@ def streamlit_app():
 
     video_path = st.session_state.uploaded_video_path
     search_query = st.session_state.search_query
-    search_mode = st.session_state.search_mode
 
-    row_one = st.columns(2, gap="large")
-    row_two = st.columns(2, gap="large")
+    row = st.columns(3, gap="large")
 
-    with row_one[0]:
+    with row[0]:
         with st.container(border=True):
             st.markdown(
                 '<div class="card-header">'
                 '<span class="card-label">01</span>'
                 '<h3 class="card-title">Upload Video</h3>'
-                '<p class="card-copy">Upload or drop a video to use for search.</p>'
+                '<p class="card-copy">Upload or drop a video file and prepare it for searching.</p>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -1491,8 +1438,6 @@ def streamlit_app():
                     st.session_state.cache_loaded = False  # Reset cache flag for new video
                     st.session_state.last_uploaded_filename = uploaded_file.name  # Track this file
                     clear_cache()  # Clear old cache for new video
-                    # st.success("Video uploaded and saved. Ready to prepare for search.")
-                    pass
                     video_path = saved_path
                 else:
                     # Same file, use the saved path
@@ -1520,22 +1465,19 @@ def streamlit_app():
                         if not st.session_state.segments:
                             st.error("No speech detected in the video. Please check if the video has audio.")
                         else:
-                            # Detect emotions for all segments
-                            st.session_state.segments = detect_all_segment_emotions(st.session_state.segments)
-                            
                             try:
                                 st.session_state.embeddings, st.session_state.model = create_embeddings(st.session_state.segments)
                                 backend_name = getattr(st.session_state.model, "backend_name", "sentence-transformers")
                                 if backend_name != "sentence-transformers":
                                     st.info(
-                                        "Video prepared using fallback text matching. Search and emotion matching will work, "
+                                        "Video prepared using fallback text matching. Search will work, "
                                         "but results may be less accurate than the transformer model."
                                     )
                             except Exception as exc:
                                 st.session_state.embeddings = None
                                 st.session_state.model = None
                                 st.warning(
-                                    "Video prepared with transcript only. Semantic and emotion search are unavailable right now. "
+                                    "Video prepared with transcript only. Semantic search is unavailable right now. "
                                     f"Reason: {exc}"
                                 )
                             st.session_state.search_results = []
@@ -1544,9 +1486,6 @@ def streamlit_app():
                             st.session_state.cache_loaded = True  # Mark cache as loaded after prepare
                             # Save to persistent cache
                             save_cache(video_path, st.session_state.segments, st.session_state.embeddings, st.session_state.model)
-                            # st.success(f"✅ Ready to search: {len(st.session_state.segments)} segments generated.")
-                            pass
-                            st.info("🎭 Emotion detection complete - emotions analyzed for all segments!")
                             st.rerun()  # Force rerun to ensure session state is properly synced
                     except Exception as e:
                         st.error(f"Error preparing video: {str(e)}")
@@ -1554,14 +1493,14 @@ def streamlit_app():
                         st.session_state.embeddings = None
                         st.session_state.model = None
 
-    with row_one[1]:
+    with row[1]:
         with st.container(border=True):
             st.markdown("<div id='video-card' class='video-card-anchor'></div>", unsafe_allow_html=True)
             st.markdown(
                 '<div class="card-header">'
                 '<span class="card-label">02</span>'
                 '<h3 class="card-title">Uploaded Video</h3>'
-                '<p class="card-copy">Play the video you uploaded and preview selected search results here.</p>'
+                '<p class="card-copy">Play the video and preview selected search results here.</p>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -1569,7 +1508,7 @@ def streamlit_app():
                 render_video_player(
                     video_path, 
                     start_time=st.session_state.selected_start, 
-                    height=300, 
+                    height=280, 
                     autoplay=st.session_state.autoplay_segment
                 )
                 # Reset autoplay flag after rendering to video instance
@@ -1581,18 +1520,17 @@ def streamlit_app():
             else:
                 st.warning("No uploaded video available yet.")
 
-    with row_two[0]:
+    with row[2]:
         with st.container(border=True):
             st.markdown(
                 '<div class="card-header">'
                 '<span class="card-label">03</span>'
-                '<h3 class="card-title">Search in Video</h3>'
-                '<p class="card-copy">Search by keyword or emotion. Results will show in the video preview card.</p>'
+                '<h3 class="card-title">Search & Summary</h3>'
+                '<p class="card-copy">Search transcripts by keyword or generate a text summary.</p>'
                 '</div>',
                 unsafe_allow_html=True,
             )
             search_query = st.text_input("Search query", value=search_query, key="search_query")
-            search_mode = st.selectbox("Search mode", ["Keyword", "Emotion"], index=0, key="search_mode")
             if st.button("Search", key="search_button"):
                 if not os.path.isfile(video_path):
                     st.warning("Upload and prepare a video first before searching.")
@@ -1601,53 +1539,34 @@ def streamlit_app():
                 else:
                     query = search_query.strip()
                     if not query:
-                        st.warning("Enter text or emotion to search.")
+                        st.warning("Enter text to search.")
                     else:
-                        if search_mode == "Keyword":
-                            results = find_segments(query, st.session_state.segments)
-                        else:
-                            # Use the emotion classifier for emotion detection
-                            classifier = load_emotion_classifier()
-                            if classifier is None:
-                                st.warning(
-                                    "⏳ Emotion classifier is loading... This may take a moment on first run. Please try again in a few seconds."
-                                )
-                                results = []
-                            else:
-                                # Find segments using the new classifier-based search
-                                results = find_segments_by_emotion_classifier(query, st.session_state.segments)
-                                if results:
-                                    st.info(f"🎭 Searching for emotion: {query.upper()}")
-                                else:
-                                    # Fallback to keyword search if no emotion matches
-                                    results = find_segments(query, st.session_state.segments)
-                                    if results:
-                                        st.info(f"No emotion match found - showing keyword results for: {query.upper()}")
+                        results = search_segments(
+                            query, 
+                            st.session_state.embeddings, 
+                            st.session_state.model, 
+                            st.session_state.segments
+                        )
                         st.session_state.search_results = results
                         st.session_state.selected_start = 0.0
                         st.session_state.selected_result = None
                         if results:
                             st.session_state.show_results = True
+                            st.session_state.show_summary = False
                             st.rerun()
                         else:
                             st.warning("No matching segments found.")
 
             if st.session_state.search_results:
-                st.markdown("<div style='margin-top: 18px;'></div>", unsafe_allow_html=True)
+                st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
                 if st.button("🔍 View Latest Results", use_container_width=True):
                     st.session_state.show_results = True
+                    st.session_state.show_summary = False
                     st.rerun()
 
-    with row_two[1]:
-        with st.container(border=True):
-            st.markdown(
-                '<div class="card-header">'
-                '<span class="card-label">04</span>'
-                '<h3 class="card-title">Generate Summary</h3>'
-                '<p class="card-copy">Create a comprehensive summary of the entire video transcript directly below.</p>'
-                '</div>',
-                unsafe_allow_html=True,
-            )
+
+            st.markdown("<hr style='margin: 18px 0; border: 0; border-top: 1px solid rgba(255,255,255,0.08);'>", unsafe_allow_html=True)
+
             if not os.path.isfile(video_path):
                 st.warning("Upload a valid video first to generate a summary.")
             elif not st.session_state.segments:
@@ -1661,7 +1580,7 @@ def streamlit_app():
                         ) or "Summary generation returned no text."
                         st.success("Summary generated successfully.")
                         st.session_state.show_summary = True
-                        st.session_state.show_results = False # Close other dialog
+                        st.session_state.show_results = False
                         st.rerun()
 
     # Mutually exclusive dialog rendering at the end of the script
@@ -1669,6 +1588,7 @@ def streamlit_app():
         show_summary_dialog(st.session_state.generated_summary)
     elif st.session_state.show_results and st.session_state.search_results:
         show_results_dialog(st.session_state.search_results)
+
 
     if st.session_state.scroll_to_video:
         st.markdown(
