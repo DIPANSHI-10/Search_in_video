@@ -1,0 +1,67 @@
+def encrypt(text, k):
+    encypted_text = ""
+
+    for ch in text:
+        if ch.isalpha():
+            if ch.isupper():
+                encypted_text += chr((ord(ch) - ord('A') + k) % 26 + ord('A'))
+            else:
+                encypted_text += chr((ord(ch) - ord('a') + k) % 26 + ord('a'))
+
+    return encypted_text
+
+
+def decrypt(ciphertext,k):
+    decrypted_text = ""
+
+    for ch in ciphertext:
+        if ch.isalpha():
+            if ch.isupper():
+                decrypted_text += chr((ord(ch) - ord('A') - k) % 26 + ord('A'))
+            else:
+                decrypted_text += chr((ord(ch) - ord('a') - k) % 26 + ord('a'))
+
+    return decrypted_text
+
+while True:
+
+    text = input("\nEnter the text (type 'exit' to quit): ")
+
+
+    if text.lower() == "exit":
+        print("Program terminated.")
+        break
+
+    text=text.replace(" ","")
+    print("\nOriginal Text:", text)
+
+    print("\nChoose the Case below:")
+    print("1. Caesar Cipher")
+    print("2. k= Length of the text")
+
+    choice = input("Enteryour choice (1 or 2): ")
+
+    # Case 1: Caesar Cipher
+    if choice == "1":
+        k=3
+
+        encrypted1= encrypt(text,k)
+        decrypted1= decrypt(encrypted1,k)
+
+        print("\nCase 1: Caesar Cipher (k=3)")
+        print("\nYour Encrypted Text:", encrypted1)
+        print("\nYour Decrypted Text:", decrypted1)
+
+    # Case 2: k= Length of the text
+    elif choice == "2":
+        k=len(text)
+
+        encrypted2= encrypt(text,k)
+        decrypted2= decrypt(encrypted2,k)
+
+        print("\nCase 2: k= Length of the text",k)
+        print("\nYour Encrypted Text:", encrypted2)
+        print("\nYour Decrypted Text:", decrypted2)
+
+    else:
+        print("\nNot Valid! Choose 1 or 2 only")
