@@ -4,17 +4,17 @@ An AI-powered video search application that transforms video content into search
 
 <p align="center">
   <a href="https://search-in-video.streamlit.app/">
-    <strong>🚀 Live Demo</strong>
+    <strong> Live Demo</strong>
   </a>
   &nbsp; | &nbsp;
   <a href="https://github.com/DIPANSHI-10/Search_in_video">
-    <strong>📂 GitHub Repository</strong>
+    <strong> GitHub Repository</strong>
   </a>
 </p>
 
 ---
 
-## 📌 Overview
+##  Overview
 
 Finding specific information in long video recordings can be time-consuming, especially when users need to locate a particular discussion, statement, or topic.
 
@@ -22,7 +22,7 @@ Finding specific information in long video recordings can be time-consuming, esp
 
 The application uses OpenAI Whisper for speech transcription, Sentence Transformers for semantic embeddings, and similarity-based retrieval to identify relevant video segments. It also generates concise summaries of video content using a TextRank-based extractive summarization approach.
 
-## 🎯 Problem Statement
+##  Problem Statement
 
 Traditional video players require users to manually navigate through lengthy recordings to find relevant information.
 
@@ -34,7 +34,7 @@ This project aims to simplify video exploration by providing:
 - Interactive video playback.
 - Automated extractive summarization.
 
-## ✨ Key Features
+##  Key Features
 
 - **Automated Speech Recognition:** Converts spoken video content into text using OpenAI Whisper.
 - **Semantic Video Search:** Finds relevant content using sentence embeddings and cosine similarity.
@@ -44,7 +44,7 @@ This project aims to simplify video exploration by providing:
 - **Persistent Caching:** Stores prepared video segments and embeddings to reduce repeated processing.
 - **User-Friendly Interface:** Provides an interactive web application built with Streamlit.
 
-## 🧠 Technology Stack
+##  Technology Stack
 
 | Category | Technologies |
 |---|---|
@@ -73,7 +73,7 @@ The application follows a multi-stage processing pipeline:
 7. **Relevant Results:** The most relevant segments are retrieved with their corresponding timestamps.
 8. **Video Summarization:** TextRank identifies important sentences and generates an extractive summary of the video transcript.
 
-## 🏗️ Project Structure
+##  Project Structure
 
 ```text
 Search_in_video/
@@ -93,7 +93,7 @@ Search_in_video/
 
 *Note: The output directory and cache files are generated during application execution.*
 
-## 🚀 Installation & Setup
+##  Installation & Setup
 
 ### 1. Clone the Repository
 
@@ -135,13 +135,13 @@ The application will be available locally at:
 http://localhost:8501
 ```
 
-## 💻 Application
+##  Application
 
 Try the deployed application:
 
 **[Launch AI-Powered Video Search](https://search-in-video.streamlit.app/)**
 
-## 🔮 Future Improvements
+##  Future Improvements
 
 - Support for additional video formats and larger video files.
 - Enhanced hybrid retrieval combining lexical and semantic search.
